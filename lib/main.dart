@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'screens/lane_screen.dart';
+import 'screens/connect_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,7 +28,7 @@ class SmartBasketApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      home: const LaneScreen(),
+      home: const ConnectScreen(),
     );
   }
 }

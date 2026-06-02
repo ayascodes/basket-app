@@ -62,4 +62,17 @@ class Product {
 
   Color get tileBorderColor =>
       HSLColor.fromAHSL(1, hue.toDouble(), 0.45, 0.74).toColor();
+
+  factory Product.fromServer(String label) {
+    final hue = label.codeUnits.fold<int>(0, (a, b) => (a * 31 + b) % 360);
+    return Product(
+      id: label,
+      name: label,
+      brand: '',
+      category: 'Scanned',
+      price: 0,
+      unit: 'item',
+      hue: hue,
+    );
+  }
 }

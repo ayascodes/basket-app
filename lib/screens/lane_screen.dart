@@ -1,6 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
+import 'package:camera/camera.dart';
+import 'package:image/image.dart' as img;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 import '../theme/app_colors.dart';
 import '../models/product.dart';
 import '../models/receipt_line.dart';
@@ -17,8 +23,16 @@ class _Toast {
   _Toast(this.id, this.message, this.kind);
 }
 
+class _DetectionEvent {
+  final String label;
+  final double sim;
+  final bool isUnknown;
+  const _DetectionEvent({required this.label, required this.sim, required this.isUnknown});
+}
+
 class LaneScreen extends StatefulWidget {
-  const LaneScreen({super.key});
+  const LaneScreen({super.key, required this.serverUrl});
+  final String serverUrl;
   @override
   State<LaneScreen> createState() => _LaneScreenState();
 }
@@ -31,8 +45,31 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
   bool _added = false;
   final List<ReceiptLine> _receipt = [];
   final List<_Toast> _toasts = [];
-  int _queueIdx = 0;
   final List<Timer> _timers = [];
+
+  // ── Camera height (resizable by drag) ────────────────────────────────────
+  double _cameraHeight = 160.0;
+  static const double _cameraMinH = 100.0;
+  static const double _cameraMaxH = 480.0;
+
+  // ── Server / WebSocket / Camera ──────────────────────────────────────────
+  WebSocketChannel? _channel;
+  CameraController? _cameraCtrl;
+  bool _streaming = false;
+  bool _capturing = false;
+  Timer? _captureTimer;
+  Uint8List? _serverFrame;
+  String? _lastLockedLabel;
+  String? _wsError;
+
+  // ── Detection popup ───────────────────────────────────────────────────────
+  _DetectionEvent? _detectionEvent;
+  Timer? _popupTimer;
+  final Map<int, DateTime> _trackFirstSeen = {};
+  final Set<int> _popupShownFor = {};
+
+  // Products the user manually deleted/edited — never re-add from server
+  final Set<String> _userEditedPids = {};
 
   late final AnimationController _scanLineCtrl;
   late final AnimationController _liveDotCtrl;
@@ -89,6 +126,8 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() => _now = DateTime.now());
     });
+
+    _connectToServer();
   }
 
   @override
@@ -97,6 +136,10 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
       t.cancel();
     }
     _clockTimer.cancel();
+    _captureTimer?.cancel();
+    _popupTimer?.cancel();
+    _channel?.sink.close();
+    _cameraCtrl?.dispose();
     _scanLineCtrl.dispose();
     _liveDotCtrl.dispose();
     _heroCtrl.dispose();
@@ -105,11 +148,229 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
     super.dispose();
   }
 
-  void _clearTimers() {
-    for (final t in _timers) {
-      t.cancel();
+  // ── Server connection ────────────────────────────────────────────────────
+
+  Future<void> _connectToServer() async {
+    await _initCamera();
+    _openWebSocket();
+  }
+
+  Future<void> _initCamera() async {
+    try {
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) return;
+      // Prefer the back camera — front cameras have narrower FOV
+      final camera = cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+      // Use max resolution — full sensor = widest possible FOV
+      // (lower presets crop the sensor, causing the "zoomed in" effect)
+      _cameraCtrl = CameraController(
+        camera,
+        ResolutionPreset.max,
+        enableAudio: false,
+        imageFormatGroup: ImageFormatGroup.jpeg,
+      );
+      await _cameraCtrl!.initialize();
+      // Belt-and-suspenders: also set minimum zoom level
+      try {
+        await _cameraCtrl!.setZoomLevel(
+          await _cameraCtrl!.getMinZoomLevel(),
+        );
+      } catch (_) {}
+    } catch (_) {}
+  }
+
+  Future<void> _openWebSocket() async {
+    try {
+      var url = widget.serverUrl.trim();
+      while (url.endsWith('/')) { url = url.substring(0, url.length - 1); }
+      url = url.replaceFirst('https://', 'wss://').replaceFirst('http://', 'ws://');
+      if (!url.endsWith('/ws')) url = '$url/ws';
+      _channel = WebSocketChannel.connect(Uri.parse(url));
+      // web_socket_channel 3.x: await ready to catch DNS/connection errors
+      await _channel!.ready;
+      if (!mounted) return;
+      _channel!.stream.listen(
+        _onServerMessage,
+        onDone: _onDisconnected,
+        onError: (_) => _onDisconnected(),
+        cancelOnError: true,
+      );
+      setState(() { _streaming = true; _wsError = null; });
+      _startCapture();
+      _scanLineCtrl.repeat();
+    } catch (e) {
+      _channel = null;
+      if (!mounted) return;
+      setState(() { _streaming = false; _wsError = 'Cannot reach server'; });
+      // Auto-retry after 4 seconds
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted && !_streaming) _openWebSocket();
+      });
     }
-    _timers.clear();
+  }
+
+  void _startCapture() {
+    _captureTimer?.cancel();
+    _captureTimer = Timer.periodic(const Duration(milliseconds: 300), (_) async {
+      if (_capturing || _channel == null || _cameraCtrl == null) return;
+      if (!_cameraCtrl!.value.isInitialized) return;
+      _capturing = true;
+      try {
+        final xFile = await _cameraCtrl!.takePicture();
+        final raw   = await xFile.readAsBytes();
+        try { await File(xFile.path).delete(); } catch (_) {}
+        // Decode full-res frame, resize to 640px wide, re-encode JPEG
+        // This preserves the full-sensor FOV while keeping bandwidth low
+        final decoded = img.decodeImage(raw);
+        if (decoded == null) return;
+        final resized = img.copyResize(decoded, width: 640);
+        final jpeg    = img.encodeJpg(resized, quality: 75);
+        final b64     = base64Encode(jpeg);
+        _channel!.sink.add(jsonEncode({'image': b64}));
+      } catch (_) {
+      } finally {
+        _capturing = false;
+      }
+    });
+  }
+
+  void _onDisconnected() {
+    if (!mounted) return;
+    _captureTimer?.cancel();
+    _scanLineCtrl.stop();
+    setState(() { _streaming = false; _wsError = 'Disconnected'; });
+    // Auto-retry after 4 seconds
+    Future.delayed(const Duration(seconds: 4), () {
+      if (mounted && !_streaming) _openWebSocket();
+    });
+  }
+
+  void _onServerMessage(dynamic message) {
+    if (!mounted) return;
+    try {
+      final data = jsonDecode(message as String) as Map<String, dynamic>;
+
+      // Live video preview from server (annotated frame)
+      if (data['image'] != null) {
+        final frame = base64Decode(data['image'] as String);
+        setState(() => _serverFrame = frame);
+      }
+
+      // Sync receipt from session_receipt
+      final raw = (data['session_receipt'] as Map?)?.cast<String, dynamic>() ?? {};
+      _syncReceiptFromServer(raw);
+
+      // Update stage with most recently locked product
+      final products = (data['products'] as Map?)?.cast<String, dynamic>() ?? {};
+      _updateStageFromProducts(products);
+    } catch (_) {}
+  }
+
+  void _syncReceiptFromServer(Map<String, dynamic> serverReceipt) {
+    if (!mounted) return;
+    // Server confirmed reset — safe to accept new detections again
+    if (serverReceipt.isEmpty) {
+      if (_userEditedPids.isNotEmpty) {
+        setState(() => _userEditedPids.clear());
+      }
+      return;
+    }
+    setState(() {
+      for (final entry in serverReceipt.entries) {
+        final label = entry.key;
+        final serverQty = (entry.value as num).toInt();
+        if (serverQty <= 0) continue;
+        // Skip anything the user intentionally deleted or adjusted
+        if (_userEditedPids.contains(label)) continue;
+        final idx = _receipt.indexWhere((l) => l.pid == label);
+        if (idx >= 0) {
+          // Only increase qty — never override a user's manual reduction
+          if (serverQty > _receipt[idx].qty) {
+            _receipt[idx] = _receipt[idx].copyWith(qty: serverQty);
+          }
+        } else {
+          _receipt.add(ReceiptLine(
+            key: label,
+            pid: label,
+            product: Product.fromServer(label),
+            variant: null,
+            unit: 0,
+            qty: serverQty,
+          ));
+        }
+      }
+    });
+  }
+
+  void _updateStageFromProducts(Map<String, dynamic> products) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    final activeIds = <int>{};
+
+    for (final entry in products.entries) {
+      final trackId = int.tryParse(entry.key.toString()) ?? 0;
+      activeIds.add(trackId);
+      final info = (entry.value as Map?)?.cast<String, dynamic>() ?? {};
+      final locked = info['locked'] == true;
+      final name   = info['name'] as String? ?? '?';
+      final sim    = ((info['sim'] as num?) ?? 0.0).toDouble();
+
+      _trackFirstSeen.putIfAbsent(trackId, () => now);
+
+      // ── Known product locked → popup + stage update ────────────────────
+      if (locked && name != '?' && !_popupShownFor.contains(trackId)) {
+        _popupShownFor.add(trackId);
+        _showDetectionPopup(name, sim, false);
+        if (name != _lastLockedLabel) {
+          _lastLockedLabel = name;
+          setState(() {
+            _product = Product.fromServer(name);
+            _scan    = _ScanState.recognized;
+            _conf    = sim * 100;
+            _added   = true;
+          });
+          _heroCtrl.forward(from: 0);
+          _confCtrl.forward(from: 0);
+        }
+      }
+
+      // ── Unknown: still unlocked after 5 s → unknown popup ─────────────
+      if (!locked && !_popupShownFor.contains(trackId)) {
+        final elapsed = now.difference(_trackFirstSeen[trackId]!);
+        if (elapsed.inSeconds >= 5) {
+          _popupShownFor.add(trackId);
+          _showDetectionPopup('?', 0.0, true);
+        }
+      }
+    }
+
+    // Remove first-seen entries for tracks no longer in frame
+    _trackFirstSeen.removeWhere((id, _) => !activeIds.contains(id));
+  }
+
+  void _showDetectionPopup(String label, double sim, bool isUnknown) {
+    HapticFeedback.mediumImpact();
+    _popupTimer?.cancel();
+    setState(() => _detectionEvent = _DetectionEvent(
+      label: label,
+      sim: sim,
+      isUnknown: isUnknown,
+    ));
+    _popupTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _detectionEvent = null);
+    });
+  }
+
+  Future<void> _callServerReset() async {
+    try {
+      var base = widget.serverUrl.trim();
+      while (base.endsWith('/')) { base = base.substring(0, base.length - 1); }
+      final req = await HttpClient().postUrl(Uri.parse('$base/reset'));
+      await (await req.close()).drain<dynamic>();
+    } catch (_) {}
   }
 
   void _toast(String msg, _ToastKind kind) {
@@ -118,52 +379,6 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
     _timers.add(
       Timer(const Duration(milliseconds: 2600), () {
         if (mounted) setState(() => _toasts.removeWhere((t) => t.id == id));
-      }),
-    );
-  }
-
-  void _triggerScan() {
-    if (_scan == _ScanState.scanning) return;
-    _clearTimers();
-    setState(() {
-      _scan = _ScanState.scanning;
-      _added = false;
-      _conf = 0;
-    });
-    _scanLineCtrl.repeat();
-    _heroCtrl.reset();
-
-    final product = kProducts[_queueIdx % kProducts.length];
-    _queueIdx++;
-
-    _timers.add(
-      Timer(const Duration(milliseconds: 1350), () {
-        if (!mounted) return;
-        final vi = product.variants?.detected;
-        final conf = 92.5 + Random().nextDouble() * 7.0;
-        _scanLineCtrl.stop();
-        setState(() {
-          _product = product;
-          _vi = vi;
-          _scan = _ScanState.recognized;
-        });
-        _heroCtrl.forward(from: 0);
-        _timers.add(
-          Timer(const Duration(milliseconds: 80), () {
-            if (mounted) {
-              setState(() => _conf = conf);
-              _confCtrl.forward(from: 0);
-            }
-          }),
-        );
-        _timers.add(
-          Timer(const Duration(milliseconds: 1150), () {
-            if (!mounted) return;
-            setState(() => _added = true);
-            _addToReceipt(product, vi);
-            _toast('${product.name} added to basket', _ToastKind.ok);
-          }),
-        );
       }),
     );
   }
@@ -233,38 +448,65 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
   }
 
   void _changeQty(String key, int delta) {
-    setState(() {
-      final idx = _receipt.indexWhere((l) => l.key == key);
-      if (idx < 0) return;
-      final newQty = _receipt[idx].qty + delta;
-      if (newQty <= 0) {
-        _receipt.removeAt(idx);
-      } else {
-        _receipt[idx] = _receipt[idx].copyWith(qty: newQty);
-      }
-    });
+    final idx = _receipt.indexWhere((l) => l.key == key);
+    if (idx < 0) return;
+    final pid    = _receipt[idx].pid;
+    final newQty = _receipt[idx].qty + delta;
+    // Any manual edit (up or down) locks that product from server overrides
+    _userEditedPids.add(pid);
+    if (newQty <= 0) {
+      setState(() => _receipt.removeAt(idx));
+    } else {
+      setState(() => _receipt[idx] = _receipt[idx].copyWith(qty: newQty));
+    }
   }
 
-  void _removeLine(String key) =>
-      setState(() => _receipt.removeWhere((l) => l.key == key));
+  void _removeLine(String key) {
+    final idx = _receipt.indexWhere((l) => l.key == key);
+    if (idx >= 0) _userEditedPids.add(_receipt[idx].pid);
+    setState(() => _receipt.removeWhere((l) => l.key == key));
+  }
 
   void _clearBasket() {
-    setState(() => _receipt.clear());
+    // Lock all current pids BEFORE clearing so server can't re-add them
+    // during the window between clear and server processing /reset.
+    // _userEditedPids will be cleared automatically when server sends empty receipt.
+    for (final l in _receipt) {
+      _userEditedPids.add(l.pid);
+    }
+    setState(() {
+      _receipt.clear();
+      _popupShownFor.clear();
+      _trackFirstSeen.clear();
+      _detectionEvent = null;
+    });
+    _popupTimer?.cancel();
+    _callServerReset();
     _toast('Basket cleared', _ToastKind.warn);
   }
 
   void _checkout() {
     if (_receipt.isEmpty) return;
     _toast("Receipt sent — you're good to go!", _ToastKind.ok);
+    // Same: lock pids before clearing so server can't re-add them
+    for (final l in _receipt) {
+      _userEditedPids.add(l.pid);
+    }
+    _callServerReset();
+    _popupTimer?.cancel();
     _timers.add(
       Timer(const Duration(milliseconds: 900), () {
         if (mounted) {
           setState(() {
             _receipt.clear();
             _product = null;
-            _scan = _ScanState.idle;
+            _lastLockedLabel = null;
+            _scan = _ScanState.scanning;
             _added = false;
             _conf = 0;
+            _popupShownFor.clear();
+            _trackFirstSeen.clear();
+            _detectionEvent = null;
           });
         }
       }),
@@ -335,6 +577,7 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
               ],
             ),
             _toastLayer(),
+            _detectionPopupLayer(),
           ],
         ),
       ),
@@ -513,107 +756,148 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
         ? AppColors.peach
         : AppColors.sky;
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-      height: 135,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(20),
-        gradient: const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFF31506B), Color(0xFF1C2D3C)],
-        ),
-        border: Border.all(color: const Color(0xFF1A2733)),
-      ),
-      clipBehavior: Clip.hardEdge,
-      child: Stack(
-        children: [
-          // Grid overlay
-          Positioned.fill(child: CustomPaint(painter: _GridPainter())),
-          // Scan line
-          if (isScanning)
-            AnimatedBuilder(
-              animation: _scanLinePos,
-              builder: (_, _) => Positioned(
-                top: 4 + _scanLinePos.value * 118,
-                left: 0,
-                right: 0,
-                child: Container(
-                  height: 2,
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [
-                        Colors.transparent,
-                        AppColors.sky,
-                        Colors.transparent,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // ── Camera view ───────────────────────────────────────────────────
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+          child: SizedBox(
+            height: _cameraHeight,
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF31506B), Color(0xFF1C2D3C)],
+                ),
+                border: Border.all(color: const Color(0xFF1A2733)),
+              ),
+              clipBehavior: Clip.hardEdge,
+              child: Stack(
+                children: [
+                  // Server frame or grid fallback
+                  if (_serverFrame != null)
+                    Positioned.fill(
+                      child: Image.memory(
+                        _serverFrame!,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                      ),
+                    )
+                  else
+                    Positioned.fill(child: CustomPaint(painter: _GridPainter())),
+                  // Scan line
+                  if (isScanning && _serverFrame == null)
+                    AnimatedBuilder(
+                      animation: _scanLinePos,
+                      builder: (_, _) => Positioned(
+                        top: 4 + _scanLinePos.value * (_cameraHeight - 17),
+                        left: 0,
+                        right: 0,
+                        child: Container(
+                          height: 2,
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Colors.transparent, AppColors.sky, Colors.transparent],
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: AppColors.sky.withAlpha(128),
+                                blurRadius: 14,
+                                spreadRadius: 2,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Reticle
+                  Center(
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 300),
+                      curve: Curves.easeOut,
+                      width: isScanning ? 150 : 112,
+                      height: isScanning ? 108 : 84,
+                      child: CustomPaint(painter: _ReticlePainter(color: reticleColor)),
+                    ),
+                  ),
+                  // Feed tags
+                  Positioned(
+                    top: 12,
+                    right: 14,
+                    child: Row(
+                      children: [
+                        _camTag(_streaming ? 'LIVE ▸ AI' : 'OFFLINE'),
+                        const SizedBox(width: 6),
+                        if (_wsError != null) _camTag('ERR'),
                       ],
                     ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: AppColors.sky.withAlpha(128),
-                        blurRadius: 14,
-                        spreadRadius: 2,
-                      ),
-                    ],
                   ),
+                  // Status bar
+                  Positioned(
+                    bottom: 12,
+                    left: 16,
+                    child: Row(
+                      children: [
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: reticleColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _streaming
+                              ? (isRecognized
+                                  ? 'Recognized · ${_product?.name}'
+                                  : 'Scanning live · AI processing…')
+                              : (_wsError != null
+                                  ? 'Reconnecting…'
+                                  : 'Connecting to server…'),
+                          style: const TextStyle(
+                            color: Color(0xFFCFE2F2),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        // ── Drag handle ───────────────────────────────────────────────────
+        GestureDetector(
+          onVerticalDragUpdate: (d) {
+            setState(() {
+              _cameraHeight = (_cameraHeight + d.delta.dy)
+                  .clamp(_cameraMinH, _cameraMaxH);
+            });
+          },
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 12),
+            height: 22,
+            color: Colors.transparent,
+            child: Center(
+              child: Container(
+                width: 44,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppColors.line,
+                  borderRadius: BorderRadius.circular(99),
                 ),
               ),
             ),
-          // Reticle
-          Center(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 300),
-              curve: Curves.easeOut,
-              width: isScanning ? 150 : 112,
-              height: isScanning ? 108 : 84,
-              child: CustomPaint(painter: _ReticlePainter(color: reticleColor)),
-            ),
           ),
-          // Feed tags
-          Positioned(
-            top: 12,
-            right: 14,
-            child: Row(
-              children: [
-                _camTag('CAM-01 ▸ TOP'),
-                const SizedBox(width: 6),
-                _camTag('CAM-02 ▸ SIDE'),
-              ],
-            ),
-          ),
-          // Status bar
-          Positioned(
-            bottom: 12,
-            left: 16,
-            child: Row(
-              children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: reticleColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  isScanning
-                      ? 'Analyzing item · matching embedding…'
-                      : isRecognized
-                      ? 'Recognized · ${_product?.brand}'
-                      : 'Awaiting item — camera idle',
-                  style: const TextStyle(
-                    color: Color(0xFFCFE2F2),
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -1139,15 +1423,21 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
             const SizedBox(width: 8),
           ],
           Expanded(
-            child: _btn(
-              label: _scan == _ScanState.scanning
-                  ? 'Scanning…'
-                  : 'Scan next item',
-              icon: Icons.document_scanner_rounded,
-              color: AppColors.sky,
-              onTap: _scan == _ScanState.scanning ? null : _triggerScan,
-              full: true,
-            ),
+            child: _streaming
+                ? _btn(
+                    label: 'Scanning live…',
+                    icon: Icons.sensors_rounded,
+                    color: AppColors.green,
+                    onTap: null,
+                    full: true,
+                  )
+                : _btn(
+                    label: _wsError != null ? 'Reconnecting…' : 'Connecting…',
+                    icon: Icons.wifi_off_rounded,
+                    color: AppColors.sky,
+                    onTap: null,
+                    full: true,
+                  ),
           ),
         ],
       ),
@@ -1654,6 +1944,120 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  // ═══════════════════════ DETECTION POPUP ═══════════════════════
+  Widget _detectionPopupLayer() {
+    return Positioned(
+      top: 12,
+      left: 16,
+      right: 16,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 380),
+        transitionBuilder: (child, anim) => SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, -1.4),
+            end: Offset.zero,
+          ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutBack)),
+          child: FadeTransition(opacity: anim, child: child),
+        ),
+        child: _detectionEvent == null
+            ? const SizedBox.shrink()
+            : _popupCard(_detectionEvent!),
+      ),
+    );
+  }
+
+  Widget _popupCard(_DetectionEvent event) {
+    final isUnknown  = event.isUnknown;
+    final accent     = isUnknown ? AppColors.red   : AppColors.green;
+    final bg         = isUnknown ? const Color(0xFFFFF0EE) : AppColors.greenSoft;
+    final icon       = isUnknown ? Icons.help_outline_rounded : Icons.check_circle_rounded;
+    final titleText  = isUnknown ? 'Unknown product' : 'Product detected';
+    final bodyText   = isUnknown ? 'Could not identify this item' : event.label;
+
+    return Material(
+      key: ValueKey(event.label + event.isUnknown.toString()),
+      elevation: 10,
+      shadowColor: accent.withAlpha(60),
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: accent.withAlpha(80)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(13),
+              ),
+              child: Icon(icon, color: Colors.white, size: 26),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    titleText,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: accent,
+                      letterSpacing: 0.6,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    bodyText,
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                      color: isUnknown ? AppColors.red : AppColors.ink,
+                      letterSpacing: -0.3,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  if (!isUnknown && event.sim > 0)
+                    Text(
+                      '${(event.sim * 100).toStringAsFixed(1)}% confidence',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.ink3,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            // 5 s countdown indicator
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: TweenAnimationBuilder<double>(
+                key: ValueKey(event.label + event.isUnknown.toString()),
+                tween: Tween(begin: 1.0, end: 0.0),
+                duration: const Duration(seconds: 5),
+                builder: (context, v, child) => CircularProgressIndicator(
+                  value: v,
+                  strokeWidth: 2.5,
+                  color: accent,
+                  backgroundColor: accent.withAlpha(40),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

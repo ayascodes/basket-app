@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../theme/app_colors.dart';
+import 'connect_screen.dart';
 import '../models/product.dart';
 import '../models/receipt_line.dart';
 import '../data/products_data.dart';
@@ -246,6 +247,20 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
     Future.delayed(const Duration(seconds: 4), () {
       if (mounted && !_streaming) _openWebSocket();
     });
+  }
+
+  void _disconnectAndGoBack() {
+    _captureTimer?.cancel();
+    _popupTimer?.cancel();
+    _channel?.sink.close();
+    _cameraCtrl?.dispose();
+    _cameraCtrl = null;
+    _channel = null;
+    if (mounted) {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const ConnectScreen()),
+      );
+    }
   }
 
   void _onServerMessage(dynamic message) {
@@ -694,6 +709,56 @@ class _LaneScreenState extends State<LaneScreen> with TickerProviderStateMixin {
                 style: const TextStyle(fontSize: 9.5, color: AppColors.ink3),
               ),
             ],
+          ),
+          const SizedBox(width: 10),
+          GestureDetector(
+            onTap: () => showDialog(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                title: const Text('Server connection'),
+                content: Text(
+                  widget.serverUrl,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: AppColors.ink3,
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Cancel'),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _disconnectAndGoBack();
+                    },
+                    child: const Text(
+                      'Change server',
+                      style: TextStyle(color: AppColors.red),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: AppColors.skySoft,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.line),
+              ),
+              child: const Icon(
+                Icons.wifi_rounded,
+                size: 17,
+                color: AppColors.skyDeep,
+              ),
+            ),
           ),
         ],
       ),
